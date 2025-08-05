@@ -150,12 +150,6 @@ public class Unobfuscator {
         return method.getDeclaringClass().getName() + "->" + method.getName() + "(" + Arrays.stream(method.getParameterTypes()).map(Class::getName).collect(Collectors.joining(",")) + ")";
     }
 
-
-    public synchronized static String getConstructorDescriptor(Constructor constructor) {
-        if (constructor == null) return null;
-        return constructor.getDeclaringClass().getName() + "->" + constructor.getName() + "(" + Arrays.stream(constructor.getParameterTypes()).map(Class::getName).collect(Collectors.joining(",")) + ")";
-    }
-
     public synchronized static String getFieldDescriptor(Field field) {
         return field.getDeclaringClass().getName() + "->" + field.getName() + ":" + field.getType().getName();
     }
@@ -221,7 +215,7 @@ public class Unobfuscator {
     public synchronized static Method loadReceiptInChat(ClassLoader classLoader) throws Exception {
         return UnobfuscatorCache.getInstance().getMethod(classLoader, () -> {
             var method = loadReceiptMethod(classLoader);
-            var methodDataList = dexkit.findMethod(new FindMethod().matcher(new MethodMatcher().addUsingString("callCreatorJid").addUsingString("reject").addUsingNumber(6175).addInvoke(DexSignUtil.getMethodDescriptor(method))));
+            var methodDataList = dexkit.findMethod(new FindMethod().matcher(new MethodMatcher().addUsingString("callCreatorJid").addUsingString("reject").addInvoke(DexSignUtil.getMethodDescriptor(method))));
             if (methodDataList.isEmpty()) throw new Exception("Receipt method not found");
             return methodDataList.get(0).getMethodInstance(classLoader);
         });
@@ -255,6 +249,25 @@ public class Unobfuscator {
             var clazzData = dexkit.findClass(FindClass.create().matcher(ClassMatcher.create().addUsingString("UPDATE_MESSAGE_MAIN_BROADCAST_SCAN_SQL")));
             if (clazzData.isEmpty()) throw new Exception("BroadcastTag class not found");
             var methodData = dexkit.findMethod(FindMethod.create().searchInClass(clazzData).matcher(MethodMatcher.create().usingStrings("participant_hash", "view_mode", "broadcast")));
+
+            // 2.25.18.xx, they splitted method and moved to the fmessage
+            if (methodData.isEmpty()) {
+                methodData = dexkit.findMethod(FindMethod.create().searchInClass(clazzData).matcher(MethodMatcher.create().usingStrings("received_timestamp", "view_mode", "message")));
+                if (!methodData.isEmpty()) {
+                    var calledMethods = methodData.get(0).getInvokes();
+                    for (var cmethod : calledMethods) {
+                        if (Modifier.isStatic(cmethod.getModifiers()) && cmethod.getParamCount() == 2 && fmessage.getName().equals(cmethod.getDeclaredClass().getName())) {
+                            var pTypes = cmethod.getParamTypes();
+                            if (pTypes.get(0).getName().equals(ContentValues.class.getName()) && pTypes.get(1).getName().equals(fmessage.getName())) {
+                                methodData.clear();
+                                methodData.add(cmethod);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
             if (methodData.isEmpty()) throw new Exception("BroadcastTag method support not found");
             var usingFields = methodData.get(0).getUsingFields();
             for (var ufield : usingFields) {
@@ -488,16 +501,6 @@ public class Unobfuscator {
     }
 
     // TODO: Classes and methods to MediaQuality
-
-    private static Class<?> loadMediaQualityClass(ClassLoader classLoader) throws Exception {
-        return UnobfuscatorCache.getInstance().getClass(classLoader, () -> {
-            var clazzMediaClass = findFirstClassUsingStrings(classLoader, StringMatchType.Contains, "getCorrectedResolution");
-            if (clazzMediaClass == null) throw new Exception("MediaQuality class not found");
-            return clazzMediaClass;
-        });
-    }
-
-
     public synchronized static Method loadMediaQualityVideoMethod2(ClassLoader classLoader) throws Exception {
         return UnobfuscatorCache.getInstance().getMethod(classLoader, () -> {
             var method = findFirstMethodUsingStrings(classLoader, StringMatchType.Contains, "getCorrectedResolution");
@@ -651,14 +654,6 @@ public class Unobfuscator {
         return UnobfuscatorCache.getInstance().getClass(loader, () -> {
             var clazz = findFirstClassUsingStrings(loader, StringMatchType.Contains, "Compatibility shadow requested");
             if (clazz == null) throw new Exception("MaterialShapeDrawable class not found");
-            return clazz;
-        });
-    }
-
-    public synchronized static Class<?> loadCustomDrawableClass(ClassLoader loader) throws Exception {
-        return UnobfuscatorCache.getInstance().getClass(loader, () -> {
-            var clazz = findFirstClassUsingStrings(loader, StringMatchType.Contains, "closeIconEnabled");
-            if (clazz == null) throw new Exception("CustomDrawable class not found");
             return clazz;
         });
     }
@@ -837,6 +832,8 @@ public class Unobfuscator {
     public synchronized static Class loadArchiveChatClass(ClassLoader loader) throws Exception {
         return UnobfuscatorCache.getInstance().getClass(loader, () -> {
             var clazz = findFirstClassUsingStrings(loader, StringMatchType.Contains, "archive/set-content-indicator-to-empty");
+            if (clazz == null)
+                clazz = findFirstClassUsingStrings(loader, StringMatchType.Contains, "archive/Unsupported mode in ArchivePreviewView:");
             if (clazz == null) throw new Exception("ArchiveHideView method not found");
             return clazz;
         });
@@ -911,7 +908,18 @@ public class Unobfuscator {
         return UnobfuscatorCache.getInstance().getMethod(loader, () -> {
             var methodData = dexkit.findMethod(FindMethod.create().matcher(MethodMatcher.create().addUsingString("app/send-presence-subscription jid=")));
             if (methodData.isEmpty()) throw new Exception("SendPresence method not found");
-            var newMethod = methodData.get(0).getCallers().singleOrNull(method1 -> method1.getParamCount() == 4);
+            var methodCallers = methodData.get(0).getCallers();
+            if (methodCallers.isEmpty()) {
+                var method = methodData.get(0);
+                var superMethodInterfaces = method.getDeclaredClass().getInterfaces();
+                if (superMethodInterfaces.isEmpty())
+                    throw new Exception("SendPresence method interface list empty");
+                var superMethod = superMethodInterfaces.get(0).findMethod(FindMethod.create().matcher(MethodMatcher.create().name(method.getName()))).firstOrNull();
+                if (superMethod == null)
+                    throw new Exception("SendPresence method interface method not found");
+                methodCallers = superMethod.getCallers();
+            }
+            var newMethod = methodCallers.firstOrNull(method1 -> method1.getParamCount() == 4);
             if (newMethod == null) throw new Exception("SendPresence method not found 2");
             return newMethod.getMethodInstance(loader);
         });
@@ -1448,7 +1456,8 @@ public class Unobfuscator {
 
     public synchronized static Class getFilterView(ClassLoader loader) throws Exception {
         return UnobfuscatorCache.getInstance().getClass(loader, () -> {
-            var results = dexkit.findClass(new FindClass().matcher(new ClassMatcher().addMethod(new MethodMatcher().name("setInboxFilterHelper"))));
+            var filter_id = Utils.getID("conversations_swipe_to_reveal_filters_stub", "id");
+            var results = dexkit.findClass(FindClass.create().matcher(ClassMatcher.create().addMethod(MethodMatcher.create().addUsingNumber(filter_id))));
             if (results.isEmpty()) throw new RuntimeException("FilterView class not found");
             return results.get(0).getInstance(loader);
         });
@@ -1614,36 +1623,18 @@ public class Unobfuscator {
         });
     }
 
-    public synchronized static Method loadTextStatusComposer(ClassLoader classLoader) throws Exception {
-        return findFirstMethodUsingStrings(classLoader, StringMatchType.Contains, "Can't put value with type");
-    }
 
-    public synchronized static Method loadTextStatusComposer2(ClassLoader classLoader) throws Exception {
-        return UnobfuscatorCache.getInstance().getMethod(classLoader, () -> {
-            Class<?> TextDataClass = classLoader.loadClass("com.whatsapp.TextData");
-            var result = dexkit.findClass(FindClass.create().matcher(
-                    ClassMatcher.create().addUsingString("*").
-                            addMethod(MethodMatcher.create().paramCount(1).addParamType(TextDataClass))
-            ));
-            if (result.isEmpty()) {
-                var tscClazzData = dexkit.getClassData(WppCore.getTextStatusComposerFragmentClass(classLoader));
-                if (tscClazzData != null) {
-                    for (var method : tscClazzData.getMethods()) {
-                        var tdMethod = method.getInvokes().stream().filter(m -> m.isMethod() && m.getParamCount() == 1 && m.getParamTypes().get(0).equals(dexkit.getClassData(TextDataClass))).findFirst();
-                        if (tdMethod.isPresent()) {
-                            return tdMethod.get().getMethodInstance(classLoader);
-                        }
-                    }
-                }
+    public synchronized static Method[] loadTextStatusData(ClassLoader classLoader) throws Exception {
+        return UnobfuscatorCache.getInstance().getMethods(classLoader, () -> {
+            var methods = dexkit.findMethod(
+                    FindMethod.create().matcher(
+                            MethodMatcher.create().addParamType("com.whatsapp.TextData")
+                    )
+            );
+            if (methods.isEmpty())
+                throw new RuntimeException("loadTextStatusData method not found");
 
-                throw new RuntimeException("TextStatusComposer2 class not found 1");
-            }
-
-            var foundClass = result.get(0).getInstance(classLoader);
-            var resultMethod = ReflectionUtils.findMethodUsingFilter(foundClass, method -> method.getParameterCount() == 1 && method.getParameterTypes()[0] == TextDataClass);
-            if (resultMethod != null)
-                return resultMethod;
-            throw new RuntimeException("TextStatusComposer2 method not found 2");
+            return methods.stream().filter(MethodData::isMethod).map(methodData -> convertRealMethod(methodData, classLoader)).toArray(Method[]::new);
         });
     }
 
@@ -1679,21 +1670,65 @@ public class Unobfuscator {
         });
     }
 
-    public synchronized static Method loadSenderPlayed(ClassLoader classLoader) throws Exception {
-        return UnobfuscatorCache.getInstance().getMethod(classLoader, () -> {
+    public synchronized static Class<?> loadSenderPlayedClass(ClassLoader classLoader) throws Exception {
+        return UnobfuscatorCache.getInstance().getClass(classLoader, () -> {
             var clazz = findFirstClassUsingStrings(classLoader, StringMatchType.Contains, "sendmethods/sendClearDirty");
             if (clazz == null) throw new RuntimeException("SenderPlayed class not found");
-            var fmessageClass = loadFMessageClass(classLoader);
-            var methodResult = ReflectionUtils.findMethodUsingFilter(clazz, method -> method.getParameterCount() == 1 && fmessageClass.isAssignableFrom(method.getParameterTypes()[0]));
-            if (methodResult == null) throw new RuntimeException("SenderPlayed method not found");
+            return clazz;
+        });
+    }
+
+    public synchronized static Method loadSenderPlayedMethod(ClassLoader classLoader) throws Exception {
+        return UnobfuscatorCache.getInstance().getMethod(classLoader, () -> {
+            var clazz = loadSenderPlayedClass(classLoader);
+            var abstractMediaMessageClass = Unobfuscator.loadAbstractMediaMessageClass(classLoader);
+            var interfaces = abstractMediaMessageClass.getInterfaces();
+
+            ArrayList<Class> interfacesList = new ArrayList<>();
+            interfacesList.add(abstractMediaMessageClass);
+            interfacesList.addAll(Arrays.asList(interfaces));
+
+            Method methodResult = null;
+            main_loop:
+            for (var method : clazz.getMethods()) {
+                if (method.getParameterCount() != 1) continue;
+                var parameterType = method.getParameterTypes()[0];
+                for (var interfaceClass : interfacesList) {
+                    if (interfaceClass.isAssignableFrom(parameterType)) {
+                        methodResult = method;
+                        break main_loop;
+                    }
+                }
+            }
+
+            // 2.25.19.xx, they refactored the SenderPlayed class
+            var fmessageClass = Unobfuscator.loadFMessageClass(classLoader);
+            if (methodResult == null) {
+                var method = findFirstMethodUsingStrings(classLoader, StringMatchType.Contains, "mediaHash and fileType not both present for upload URL generation");
+                if (method != null) {
+                    var cMethods = dexkit.getMethodData(method).getInvokes();
+                    Collections.reverse(cMethods);
+                    for (var cmethod : cMethods) {
+                        if (cmethod.isMethod() && cmethod.getParamCount() == 1) {
+                            var cParamType = cmethod.getParamTypes().get(0).getInstance(classLoader);
+                            if (fmessageClass.isAssignableFrom(cParamType)) {
+                                methodResult = cmethod.getMethodInstance(classLoader);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (methodResult == null) throw new RuntimeException("SenderPlayed method not found 2");
             return methodResult;
         });
     }
 
     public synchronized static Method loadSenderPlayedBusiness(ClassLoader classLoader) throws Exception {
         return UnobfuscatorCache.getInstance().getMethod(classLoader, () -> {
-            var loadSenderPlayed = loadSenderPlayed(classLoader);
-            var foundMethod = ReflectionUtils.findMethodUsingFilter(loadSenderPlayed.getDeclaringClass(), method -> method.getParameterCount() > 0 && method.getParameterTypes()[0] == Set.class);
+            var loadSenderPlayed = loadSenderPlayedClass(classLoader);
+            var foundMethod = ReflectionUtils.findMethodUsingFilter(loadSenderPlayed, method -> method.getParameterCount() > 0 && method.getParameterTypes()[0] == Set.class);
             if (foundMethod == null)
                 throw new RuntimeException("SenderPlayedBusiness method not found");
             return foundMethod;
@@ -1764,11 +1799,6 @@ public class Unobfuscator {
         if (method == null) throw new RuntimeException("CheckCustomRom method not found");
         return method;
     }
-
-//    public static synchronized Class loadGetContactInfoClass(ClassLoader classLoader) throws Exception {
-//        return UnobfuscatorCache.getInstance().getClass(classLoader, () -> findFirstClassUsingStrings(classLoader, StringMatchType.Contains, "unknown@unknown"));
-//
-//    }
 
     public static synchronized Method loadTranscribeMethod(ClassLoader classLoader) throws Exception {
         return UnobfuscatorCache.getInstance().getMethod(classLoader, () -> findFirstMethodUsingStrings(classLoader, StringMatchType.Contains, "transcribe: starting transcription"));
@@ -1869,33 +1899,6 @@ public class Unobfuscator {
         });
     }
 
-//    public static Method loadChangeTitleLogoMethod(ClassLoader classLoader) throws Exception {
-//        return UnobfuscatorCache.getInstance().getMethod(classLoader, () -> {
-//            var id = Utils.getID("toolbar_logo", "id");
-//            var methodData = dexkit.findMethod(
-//                    FindMethod.create()
-//                            .matcher(MethodMatcher.create().addUsingNumber(id))
-//            );
-//            if (methodData.isEmpty())
-//                throw new RuntimeException("ChangeTitleLogo method not found");
-//            return methodData.get(0).getMethodInstance(classLoader);
-//        });
-//    }
-
-//    public static Field loadChangeTitleLogoField(ClassLoader classLoader) throws Exception {
-//        return UnobfuscatorCache.getInstance().getField(classLoader, () -> {
-//            var methodData = dexkit.getMethodData(loadChangeTitleLogoMethod(classLoader));
-//            var clazz = WppCore.getHomeActivityClass(classLoader);
-//            var usingFields = methodData.getUsingFields();
-//            for (var uField : usingFields) {
-//                var field = uField.getField().getFieldInstance(classLoader);
-//                if (field.getDeclaringClass() == clazz && field.getType() == Integer.class) {
-//                    return field;
-//                }
-//            }
-//            throw new RuntimeException("ChangeTitleLogo field not found");
-//        });
-//    }
 
     public static Class<?> loadFilterItemClass(ClassLoader classLoader) throws Exception {
         return UnobfuscatorCache.getInstance().getClass(classLoader, () -> {
@@ -1908,18 +1911,6 @@ public class Unobfuscator {
         });
     }
 
-//    public static Method loadActiveButtonNav(ClassLoader classLoader) throws Exception {
-//        return UnobfuscatorCache.getInstance().getMethod(classLoader, () -> {
-//            var methodList = dexkit.findClass(
-//                    FindClass.create().matcher(ClassMatcher.create().addUsingString("NavigationBar", StringMatchType.Equals))
-//            ).findMethod(
-//                    FindMethod.create().matcher(MethodMatcher.create().name("setActiveIndicatorDrawable"))
-//            );
-//            return methodList.get(0).getMethodInstance(classLoader);
-//        });
-//
-//    }
-
     public static Class[] loadProximitySensorListenerClasses(ClassLoader classLoader) throws Exception {
         return UnobfuscatorCache.getInstance().getClasses(classLoader, () -> {
             var classDataList = dexkit.findClass(
@@ -1930,7 +1921,12 @@ public class Unobfuscator {
     }
 
     public static Class<?> loadRefreshStatusClass(ClassLoader classLoader) throws Exception {
-        return UnobfuscatorCache.getInstance().getClass(classLoader, () -> findFirstClassUsingStrings(classLoader, StringMatchType.Contains, "Report tab open only once per session"));
+        return UnobfuscatorCache.getInstance().getClass(classLoader, () -> {
+            MethodDataList methods = dexkit.findMethod(FindMethod.create().matcher(MethodMatcher.create().addUsingNumber(8126).addUsingNumber(11917)));
+            if (methods.isEmpty())
+                throw new Exception("Refresh Status Class Not Found!");
+            return methods.get(0).getClassInstance(classLoader);
+        });
     }
 
     public static Method loadTcTokenMethod(ClassLoader classLoader) throws Exception {
